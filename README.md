@@ -1,0 +1,227 @@
+# HTR-XDNA Server
+
+**Zero-GPU, OpenAI-compatible Multimodal & Decisions API inference server for AMD XDNA2 (Strix Halo) NPUs**, powered by the **HTR `SO4-3.00` (3.000 BPW)** trellis codec.
+
+Run fast local text, vision, video, speech (in/out), tool calling, and zero-token Decisions API models **100% on the 32-core XDNA2 NPU + Zen 5 CPU** — **without touching the iGPU (`/dev/kfd`, `/dev/dri`, ROCm)** — so your Radeon 8060S stays 100% free for heavy vLLM / diffusion / graphics workloads.
+
+- **Quantizer & Codec (`SO4-3.00`):** [`HawgAuto/HTR`](https://github.com/HawgAuto/HTR) (`htr/xdna_so4.py`, [`docs/XDNA_SO4.md`](https://github.com/HawgAuto/HTR/blob/main/docs/XDNA_SO4.md))
+- **Pre-Quantized Checkpoints on Hugging Face:**
+  - [`hstolte/LFM3-Omni-2B-HTR-SO4`](https://huggingface.co/hstolte/LFM3-Omni-2B-HTR-SO4) — Vision + Video + Audio In/Out (24 kHz WAV) + Tool Calling (`~2.15 GB`)
+  - [`hstolte/LFM3-1.7B-HTR-SO4`](https://huggingface.co/hstolte/LFM3-1.7B-HTR-SO4) — Reasoning (`<think>`) + Tool Calling (`~1.13 GB`)
+  - [`hstolte/d1-Omni-2B-HTR-SO4`](https://huggingface.co/hstolte/d1-Omni-2B-HTR-SO4) — System One / Jev Decisions API (`/api/v1/decide`) with text, JSON, vision `box`, and native audio (`~1.72 GB`)
+
+---
+
+## Highlights
+
+- **Beats Halogen on stock `Power Mode: Default`:** Over **`7,000 tok/s`** prefill (`M=1024`), **`65–72 tok/s`** single-sequence decode (`M=1`), **`73–155 tok/s`** lossless speculative decode (`M=8` n-gram + lookahead), and **`269.5 tok/s`** aggregate continuous batching (`B=8`).
+- **3.000 BPW `SO4-3.00` Hardware-Native Codec:** `L=11` (`2,048`-state, `16 KiB`) `vldb.4x32` LUT + explicit sign separation + both-side RHT-128 + unified decode/prefill AIE2P weight slab (`weights_so4.bin`).
+- **Paged INT8 KV Cache (`--kv-dtype int8`, default):** **`1.91x` smaller KV RAM** (`188.7 KiB/block` vs `360 KiB/block` BF16; `32,768` cached tokens in `~377 MiB`) with **`-0.0011` PPL delta** (`cos = 0.999632`) and `0.00e+00` prefix-share / batch parity.
+- **Zero-Copy 16-Token Radix Prefix Caching:** Shares both paged KV blocks AND `639 KiB` hybrid ShortConv state snapshots across turns, including SHA-256-tagged multimodal vision/video/audio blocks.
+- **Full Multimodal Omni Runtime (Zero GPU):** Standalone PyTorch CPU BF16 encoders/decoders (zero `trust_remote_code`) for images, videos (+ soundtrack), 16 kHz audio input, and 24 kHz WAV speech output (`modalities: ["text", "audio"]`).
+- **Native Decisions API (`POST /api/v1/decide`):** Implements the [TypeSafe / Jev Decisions API](https://jevtypesafeai.com/decision-api) over `d1-Omni-2B` using native C bidirectional `"set"` full-attention (`so4_engine_d1_forward`, `output_tokens = 0`) for parallel `choose`, `scale`, `noul`, `text` / `number` JSON-pointer extraction, `multiple`, `estimate`, vision `box` grounding, and native audio classification in **`~36 ms/decision`**.
+- **Automatic Three-Way Hot-Swap:** Transparently swaps between `LFM3-Omni-2B`, `LFM3-1.7B`, and `d1-Omni-2B` in **`~2.8 s`** based on the incoming request's `model` field or `/api/v1/decide` route.
+
+---
+
+## Benchmarks (AMD Strix Halo, Stock `Power Mode: Default`, Zero GPU)
+
+| Model | Weight Size | Prefill `M=1024` | Decode `M=1` | Lossless Spec `M=8` | WikiText-2 PPL (Post-1K) | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **`LFM3-1.7B` (`SO4-3.00`)** | `1.13 GB` | **`7,175 tok/s`** | **`67.0 tok/s`** | **`73.0 tok/s`** | **`10.9968`** | Thinking (`<think>`) + Tool Calling |
+| **`LFM3-Omni-2B` (`SO4-3.00`)** | `2.15 GB` | **`7,037 tok/s`** | **`71.5 tok/s`** | **`154.6 tok/s`** | `14.13` | Vision + Video + Audio In/Out (24 kHz WAV) |
+| **`d1-Omni-2B` (`SO4-3.00`)** | `1.72 GB` | **`7,062 tok/s`** | **`72.2 tok/s`** | — | — | `36.2 ms/decision`, Vision `box` IoU `0.87`, `output_tokens=0` |
+
+- **Continuous Batching (`B=8` concurrent streams, `LFM3-Omni-2B`):** `269.5 tok/s` aggregate decode throughput.
+- **KV Cache Compression (`--kv-dtype int8` vs `bf16`):** `3.7199` vs `3.7211` PPL (`Δ = -0.0011`), `1.91x` less KV RAM.
+- **Zero iGPU footprint:** Server enforces `ROCR_VISIBLE_DEVICES=""`, `HIP_VISIBLE_DEVICES=""`, `CUDA_VISIBLE_DEVICES=""` before importing PyTorch.
+
+---
+
+## Quick Start
+
+### 1. Prerequisites
+
+- **Hardware:** AMD Ryzen AI Max / Strix Halo (32-core XDNA2 / AIE2P NPU) with the Linux `amdxdna` driver (`/dev/accel/accel0`).
+- **Runtime dependency:** [`hrx-loom`](https://github.com/nod-ai/hrx-loom) / IREE XDNA runtime providing `libiree.so` and IREE runtime C headers (`iree/hal/api.h`) to build `libxdna_hal.so`.
+  - Pre-compiled AIE2P `.xdna` ELF kernels for all shipped LFM3 shapes are **already bundled** in `kernels/so4/` and `kernels/i8/` — you do **not** need `loom-compile` just to serve!
+- **System tools:** `gcc` (with AVX-512 + OpenMP), Python 3.10+, and `ffmpeg` (optional fallback for exotic audio/video containers).
+
+### 2. Clone, Install, and Build `libxdna_hal.so`
+
+```bash
+git clone https://github.com/HawgAuto/htr-xdna-server.git
+cd htr-xdna-server
+
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+# Point to your IREE headers & libiree.so (auto-detected if in .venv/bin or ./hrx-headers)
+IREE_HEADERS_DIR=/path/to/iree/runtime/src \
+LIBIREE_PATH=/path/to/libiree.so \
+bash scripts/build_hal.sh
+```
+
+### 3. Download Pre-Quantized `HTR-SO4` Models
+
+```bash
+# Download all 3 models (or pass: omni | 1.7b | d1)
+bash scripts/download_models.sh all
+```
+
+Or download individually via Hugging Face CLI:
+
+```bash
+hf download hstolte/LFM3-Omni-2B-HTR-SO4 --local-dir models/LFM3-Omni-2B-HTR-SO4
+hf download hstolte/LFM3-1.7B-HTR-SO4    --local-dir models/LFM3-1.7B-HTR-SO4
+hf download hstolte/d1-Omni-2B-HTR-SO4   --local-dir models/d1-Omni-2B-HTR-SO4
+```
+
+### 4. Start the Server
+
+```bash
+python3 openai_server.py \
+  --host 0.0.0.0 \
+  --port 8098 \
+  --model LFM3-Omni-2B \
+  --kv-dtype int8 \
+  --kv-blocks 2048
+```
+
+Check health:
+
+```bash
+curl -s http://localhost:8098/health | jq .
+```
+
+---
+
+## API Examples
+
+### OpenAI Chat Completions (Text, Streaming, Tools & `<think>`)
+
+```bash
+curl -s http://localhost:8098/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "LFM3-1.7B",
+    "messages": [{"role": "user", "content": "What is the weather in Austin?"}],
+    "tools": [{
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get current weather for a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+      }
+    }],
+    "max_tokens": 128
+  }' | jq .
+```
+
+### Multimodal Chat (Vision + 24 kHz WAV Speech Output)
+
+```bash
+curl -s http://localhost:8098/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "LFM3-Omni-2B",
+    "modalities": ["text", "audio"],
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,<BASE64_PNG>"}},
+        {"type": "text", "text": "Describe this image in one short sentence."}
+      ]
+    }],
+    "max_tokens": 128
+  }' | jq '{text: .choices[0].message.content, audio_bytes: (.choices[0].message.audio.data | length)}'
+```
+
+### Decisions API (`POST /api/v1/decide` — Auto Hot-Swaps to `d1-Omni-2B`)
+
+Compatible with the [TypeSafe / Jev Decisions API](https://jevtypesafeai.com/decision-api) (`POST /api/v1/decide`, `/v1/decide`, `/v1/decisions`, and `/api/v1/decide/batch`). Supports `choose`, `scale`, `noul` (boolean confidence), `text` / `number` JSON-pointer extraction, `multiple`, `estimate`, vision `box` localization (`assets`), and native audio (`media`) with **`output_tokens: 0`**:
+
+```bash
+curl -s http://localhost:8098/api/v1/decide \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "jev-latest",
+    "state": {
+      "customer": "Ada Lovelace",
+      "amount_due": 1450,
+      "ticket": "Double-charged $1,450 on enterprise invoice — please refund urgently!"
+    },
+    "questions": {
+      "department": {"type": "choose", "options": ["billing", "sales", "technical"]},
+      "urgency":    {"type": "scale", "min": 0, "max": 2, "labels": ["Low", "Medium", "Critical"]},
+      "is_urgent":  {"type": "noul", "prompt": "Does this ticket require immediate escalation?"},
+      "customer":   {"type": "text", "prompt": "Extract the customer name"},
+      "amount":     {"type": "number", "prompt": "Extract the disputed dollar amount"}
+    }
+  }' | jq .
+```
+
+---
+
+## Supporting Other Models (Beyond LFM3)
+
+Want to run **your own model** (another LFM hybrid, or a pure Transformer like **Qwen3**, **Llama-3**, **Mistral**, **Gemma-3**, or **SmolLM2**) on the XDNA2 NPU?
+
+The `SO4-3.00` quantizer, AIE2P GEMM kernel generators, INT8 paged KV cache, and OpenAI server are designed to be straightforward to extend:
+
+1. **Quantize on CPU with [`HawgAuto/HTR`](https://github.com/HawgAuto/HTR):**
+   `htr-quantize-xdna` already understands both LFM (`operator_norm`, `feed_forward.w1/w2/w3`) and standard Hugging Face Transformer weights (`input_layernorm`, `mlp.gate_proj/up_proj/down_proj`, optional `q_norm`/`k_norm`), producing a self-contained checkpoint directory:
+   ```bash
+   htr-quantize-xdna \
+     --model /path/to/YourModel \
+     --out /path/to/YourModel-HTR-SO4 \
+     --calib /path/to/wiki.train.raw \
+     --export-unified
+   ```
+2. **Compile any new `(N, K)` kernel shapes:**
+   If your model introduces `(N, K)` matrix shapes not already in `kernels/so4/` or `kernels/i8/` (must satisfy `N % 512 == 0, K % 256 == 0`), generate and compile them in ~1–2 minutes using the bundled generators in `kernels/generators/` (`gen_so4_decode_32t.py`, `gen_so4_prefill_m512_v2.py`, `gen_so4_prefill_m256.py`, `gen_i8_prefill_128.py`).
+3. **Boot directly with `--model-dir`:**
+   ```bash
+   python3 openai_server.py --model-dir /path/to/YourModel-HTR-SO4 --kv-dtype int8
+   ```
+
+See **[`docs/ADDING_MODELS.md`](docs/ADDING_MODELS.md)** for the full step-by-step bring-up guide, manifest shape-check script, alignment padding tips, and the exact checklist for non-LFM architectures (no QK-norm, QKV bias, GeGLU, custom chat templates, and custom multimodal towers).
+
+---
+
+## Repository Layout
+
+| Path | Description |
+|---|---|
+| `openai_server.py` | Top-level server launcher (`--host`, `--port`, `--model`, `--models-dir`, `--model-dir`, `--kv-dtype`) |
+| `src/xdna_hal.c`, `src/lfm3_so4_engine.c`, `src/xdna_combined.c` | Native C XDNA2 HAL + SO4-3.00 engine (paged INT8/BF16 KV pool, continuous batching, `d1` bidirectional attention, AVX-512 attention & conv) |
+| `src/engine_scheduler.py` | Continuous batching scheduler, zero-copy 16-token radix prefix cache, lossless `M=8` spec decode, 3-way hot-swap |
+| `src/omni_runtime.py` | Standalone zero-GPU CPU BF16 vision, video, audio-in, and 24 kHz WAV speech-out runtime |
+| `src/d1_decision_runtime.py` | Native System One / Jev Decisions API runtime (`choose`, `scale`, `noul`, `text`, `number`, `multiple`, `estimate`, `box`) |
+| `src/chat_protocol.py` | LFM3 prompt builder, multimodal placeholder expansion, streaming `<think>` & `<tool_call>` parser |
+| `src/so4_runner.py` | Low-level NPU engine loader, benchmark & perplexity runner |
+| `kernels/so4/`, `kernels/i8/` | Pre-compiled AIE2P `.xdna` ELF kernels for all shipped LFM3 shapes |
+| `kernels/generators/` | AIE2P kernel generators for compiling new `(N, K)` matrix shapes |
+| `scripts/build_hal.sh`, `scripts/download_models.sh` | Build and model-download helper scripts |
+| `tests/test_openai_e2e.py`, `tests/test_decisions_e2e.py` | End-to-end HTTP test suites (multimodal, prefix cache, `B=8` batching, tools, Decisions API, 3-way hot-swap) |
+| `docs/ADDING_MODELS.md` | Step-by-step guide to quantizing and bootstrapping other (non-LFM) models |
+
+---
+
+## Running the End-to-End Tests
+
+With the server running on `http://127.0.0.1:8098`:
+
+```bash
+python3 tests/test_openai_e2e.py
+python3 tests/test_decisions_e2e.py
+```
+
+---
+
+## License & Acknowledgments
+
+- **Code in this repository:** [MIT License](LICENSE).
+- **Model weights:** Published `hstolte/*-HTR-SO4` checkpoints are quantized derivatives of [LiquidAI](https://huggingface.co/LiquidAI) LFM3 models and remain subject to the **LFM Open License v1.0** (`LICENSE` included in each model repository).
+- Built on **[`HawgAuto/HTR`](https://github.com/HawgAuto/HTR)** (`SO4-3.00` trellis codec), AMD `amdxdna`, and the IREE / `hrx-loom` AIE2P toolchain.
