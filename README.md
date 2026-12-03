@@ -19,7 +19,7 @@ Run fast local text, vision, video, speech (in/out), tool calling, and zero-toke
 - **Paged INT8 KV Cache (`--kv-dtype int8`, default):** **`1.91x` smaller KV RAM** (`188.7 KiB/block` vs `360 KiB/block` BF16; `32,768` cached tokens in `~377 MiB`) with **`-0.0011` PPL delta** (`cos = 0.999632`) and `0.00e+00` prefix-share / batch parity.
 - **Zero-Copy 16-Token Radix Prefix Caching:** Shares both paged KV blocks AND `639 KiB` hybrid ShortConv state snapshots across turns, including SHA-256-tagged multimodal vision/video/audio blocks.
 - **Full Multimodal Omni Runtime (Zero GPU):** Standalone PyTorch CPU BF16 encoders/decoders (zero `trust_remote_code`) for images, videos (+ soundtrack), 16 kHz audio input, and 24 kHz WAV speech output (`modalities: ["text", "audio"]`).
-- **Native Decisions API (`POST /api/v1/decide`):** Implements the [TypeSafe / Jev Decisions API](https://jevtypesafeai.com/decision-api) over `d1-Omni-2B` using native C bidirectional `"set"` full-attention (`so4_engine_d1_forward`, `output_tokens = 0`) for parallel `choose`, `scale`, `noul`, `text` / `number` JSON-pointer extraction, `multiple`, `estimate`, vision `box` grounding, and native audio classification in **`~36 ms/decision`**.
+- **Native Decisions API (`POST /api/v1/decide`):** Implements the [TypeSafe / Jev Decisions API](https://jevtypesafeai.com/decision-api) over `d1-Omni-2B` using native C bidirectional `"set"` full-attention (`so4_engine_d1_forward`, `output_tokens = 0`) for parallel `choice`, `score`, `noul`, `text` / `number` JSON-pointer extraction, `multiple`, `estimate`, vision `box` grounding, and native audio classification in **`~36 ms/decision`**.
 - **Automatic Three-Way Hot-Swap:** Transparently swaps between `LFM3-Omni-2B`, `LFM3-1.7B`, and `d1-Omni-2B` in **`~2.8 s`** based on the incoming request's `model` field or `/api/v1/decide` route.
 
 ---
@@ -140,7 +140,7 @@ curl -s http://localhost:8098/v1/chat/completions \
 
 ### Decisions API (`POST /api/v1/decide` — Auto Hot-Swaps to `d1-Omni-2B`)
 
-Compatible with the [TypeSafe / Jev Decisions API](https://jevtypesafeai.com/decision-api) (`POST /api/v1/decide`, `/v1/decide`, `/v1/decisions`, and `/api/v1/decide/batch`). Supports `choose`, `scale`, `noul` (boolean confidence), `text` / `number` JSON-pointer extraction, `multiple`, `estimate`, vision `box` localization (`assets`), and native audio (`media`) with **`output_tokens: 0`**:
+Compatible with the [TypeSafe / Jev Decisions API](https://jevtypesafeai.com/decision-api) (`POST /api/v1/decide`, `/v1/decide`, `/v1/decisions`, and `/api/v1/decide/batch`). Supports `choice`, `score`, `noul` (boolean confidence), `text` / `number` JSON-pointer extraction, `multiple`, `estimate`, vision `box` localization (`assets`), and native audio (`media`) with **`output_tokens: 0`**:
 
 ```bash
 curl -s http://localhost:8098/api/v1/decide \
@@ -153,11 +153,19 @@ curl -s http://localhost:8098/api/v1/decide \
       "ticket": "Double-charged $1,450 on enterprise invoice — please refund urgently!"
     },
     "questions": {
-      "department": {"type": "choose", "options": ["billing", "sales", "technical"]},
-      "urgency":    {"type": "scale", "min": 0, "max": 2, "labels": ["Low", "Medium", "Critical"]},
-      "is_urgent":  {"type": "noul", "prompt": "Does this ticket require immediate escalation?"},
-      "customer":   {"type": "text", "prompt": "Extract the customer name"},
-      "amount":     {"type": "number", "prompt": "Extract the disputed dollar amount"}
+      "department": {
+        "type": "choice",
+        "instructions": "Which department should handle this ticket?",
+        "criteria": {"billing": "Payment/invoice refunds", "sales": "Purchasing", "technical": "Bugs/outages"}
+      },
+      "urgency": {
+        "type": "score",
+        "instructions": "Rate the customer urgency level.",
+        "legend": ["Low", "Moderate", "Critical"]
+      },
+      "is_urgent": {"type": "noul", "instructions": "Does this ticket require immediate escalation?"},
+      "customer":  {"type": "text", "instructions": "Extract the customer name"},
+      "amount":    {"type": "number", "instructions": "Extract the disputed dollar amount"}
     }
   }' | jq .
 ```
@@ -198,7 +206,7 @@ See **[`docs/ADDING_MODELS.md`](docs/ADDING_MODELS.md)** for the full step-by-st
 | `src/xdna_hal.c`, `src/lfm3_so4_engine.c`, `src/xdna_combined.c` | Native C XDNA2 HAL + SO4-3.00 engine (paged INT8/BF16 KV pool, continuous batching, `d1` bidirectional attention, AVX-512 attention & conv) |
 | `src/engine_scheduler.py` | Continuous batching scheduler, zero-copy 16-token radix prefix cache, lossless `M=8` spec decode, 3-way hot-swap |
 | `src/omni_runtime.py` | Standalone zero-GPU CPU BF16 vision, video, audio-in, and 24 kHz WAV speech-out runtime |
-| `src/d1_decision_runtime.py` | Native System One / Jev Decisions API runtime (`choose`, `scale`, `noul`, `text`, `number`, `multiple`, `estimate`, `box`) |
+| `src/d1_decision_runtime.py` | Native System One / Jev Decisions API runtime (`choice`, `score`, `noul`, `text`, `number`, `multiple`, `estimate`, `box`) |
 | `src/chat_protocol.py` | LFM3 prompt builder, multimodal placeholder expansion, streaming `<think>` & `<tool_call>` parser |
 | `src/so4_runner.py` | Low-level NPU engine loader, benchmark & perplexity runner |
 | `kernels/so4/`, `kernels/i8/` | Pre-compiled AIE2P `.xdna` ELF kernels for all shipped LFM3 shapes |
